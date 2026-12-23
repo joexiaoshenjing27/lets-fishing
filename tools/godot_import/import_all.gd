@@ -124,8 +124,6 @@ func _import_meshes() -> void:
 			arrays[Mesh.ARRAY_VERTEX] = pos_arr
 			if norm_arr.size() == vcount:
 				arrays[Mesh.ARRAY_NORMAL] = norm_arr
-			if tan_arr.size() == vcount * 4:
-				arrays[Mesh.ARRAY_TANGENT] = tan_arr
 			if col_arr.size() == vcount:
 				arrays[Mesh.ARRAY_COLOR] = col_arr
 			if uv0_arr.size() == vcount:
@@ -552,7 +550,7 @@ func _add_light(n: Node3D, c: Dictionary) -> void:
 	if lt == 1:
 		light = DirectionalLight3D.new()
 		light.light_energy = intensity * 0.85
-		light.shadow_enabled = int(c.get("shadowType", 0)) > 0
+		light.shadow_enabled = false # Disabled for Chromebook/WebGL2 60fps; baked lightmaps handle shadows
 	elif lt == 0:
 		var sl := SpotLight3D.new()
 		sl.spot_range = float(c.get("range", 10.0))

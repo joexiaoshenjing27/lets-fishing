@@ -42,7 +42,7 @@ def optimize_lightmap_imports() -> int:
             orig = txt
             txt = re.sub(r"compress/mode=\d+", "compress/mode=1", txt)
             txt = re.sub(r"compress/high_quality=true", "compress/high_quality=false", txt)
-            txt = re.sub(r"process/size_limit=\d+", "process/size_limit=256", txt)
+            txt = re.sub(r"process/size_limit=\d+", "process/size_limit=128", txt)
             if txt != orig:
                 open(p, "w", encoding="utf-8").write(txt)
                 changed += 1
@@ -54,9 +54,9 @@ def update_export_presets(refs: set[str]) -> tuple[int, int]:
     all_meshes = [fn for fn in os.listdir(mesh_dir) if fn.endswith(".res")]
     unreferenced = sorted(fn for fn in all_meshes if fn not in refs)
 
-    # Keep only the core SFX & music clips actually played in web build
+    # Keep core SFX & sea ambience (exclude huge 22MB+9MB music loops for fast Chromebook web load)
     keep_audio = {
-        "MainMenu.ogg", "BossFight1.ogg", "SeaAmbient_Loop_Stereo.ogg",
+        "SeaAmbient_Loop_Stereo.ogg",
         "Click.ogg", "Hover.ogg", "Error.ogg", "Win.ogg", "WinRound.ogg",
         "QuestFinished.ogg", "BaitInWater.ogg", "DropInWater.ogg", "Eating.ogg",
         "PunchSwoosh.ogg", "FishPunchHit.ogg", "Hitmarker.ogg", "Explosion.ogg",
