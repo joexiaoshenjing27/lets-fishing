@@ -8,6 +8,8 @@ var asset_by_guid: Dictionary = {}
 var asset_by_rel: Dictionary = {}
 var lm_overrides: Dictionary = {}
 var current_scene_name: String = ""
+var current_scene_lm_lights: Array = []
+var current_scene_lm_dirs: Array = []
 var mesh_cache: Dictionary = {}
 var mat_cache: Dictionary = {}
 var shader_cache: Dictionary = {}
@@ -205,14 +207,22 @@ func _import_materials() -> void:
 		if kws.has("_ALPHATEST_ON"):
 			sm.set_shader_parameter("AlphaClip", 1.0)
 
+		var has_emission_kw := kws.has("_EMISSION")
 		var floats: Dictionary = md.get("floats", {})
 		for k in floats.keys():
-			sm.set_shader_parameter(_strip_u(str(k)), float(floats[k]))
+			var uname := _strip_u(str(k))
+			if uname == "Emission" and not has_emission_kw:
+				sm.set_shader_parameter(uname, 0.0)
+				continue
+			sm.set_shader_parameter(uname, float(floats[k]))
 
 		var colors: Dictionary = md.get("colors", {})
 		for k in colors.keys():
 			var uname := _strip_u(str(k))
 			if floats.has(k):
+				continue
+			if uname == "EmissionColor" and not has_emission_kw:
+				sm.set_shader_parameter(uname, Color(0, 0, 0, 1))
 				continue
 			var c: Array = colors[k]
 			if c.size() >= 4:
@@ -298,6 +308,8 @@ func _import_scenes() -> void:
 				count += 1
 		root.free()
 	current_scene_name = ""
+	current_scene_lm_lights.clear()
+	current_scene_lm_dirs.clear()
 	print("Imported scenes: %d" % count)
 
 func _import_prefabs() -> void:
@@ -384,14 +396,20 @@ func _add_scene_environment(root: Node3D, data: Dictionary) -> void:
 		lm_set.ambient_ground = Color(agr[0], agr[1], agr[2], agr[3])
 	lm_set.ambient_intensity = float(rs.get("ambientIntensity", 1.0))
 
+	current_scene_lm_lights.clear()
+	current_scene_lm_dirs.clear()
 	var lms: Array = data.get("lightmaps", [])
 	for lm in lms:
 		var lp_rel := str(lm.get("light", ""))
 		var dp_rel := str(lm.get("dir", ""))
 		var lt_res: String = str(asset_by_rel.get(lp_rel, ""))
 		var dt_res: String = str(asset_by_rel.get(dp_rel, ""))
-		lm_set.lightmap_lights.append(load(lt_res) if lt_res != "" and ResourceLoader.exists(lt_res) else null)
-		lm_set.lightmap_dirs.append(load(dt_res) if dt_res != "" and ResourceLoader.exists(dt_res) else null)
+		var lt: Texture2D = load(lt_res) if lt_res != "" and ResourceLoader.exists(lt_res) else null
+		var dt: Texture2D = load(dt_res) if dt_res != "" and ResourceLoader.exists(dt_res) else null
+		lm_set.lightmap_lights.append(lt)
+		lm_set.lightmap_dirs.append(dt)
+		current_scene_lm_lights.append(lt)
+		current_scene_lm_dirs.append(dt)
 	root.add_child(lm_set)
 
 	var we := WorldEnvironment.new()
@@ -408,12 +426,10 @@ func _add_scene_environment(root: Node3D, data: Dictionary) -> void:
 		sky.sky_material = sm
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.0, 0.0, 0.0) # Handled explicitly in ported shaders via lightmaps + ambient globals
+	env.ambient_light_color = Color(0.0, 0.0, 0.0)
 	env.ambient_light_energy = 0.0
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.glow_enabled = true
-	env.glow_intensity = 0.25
-	env.glow_bloom = 0.08
+	env.glow_enabled = false
 	we.environment = env
 	root.add_child(we)
 
@@ -497,12 +513,6 @@ func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String 
 	var cs := int(rend.get("castShadows", 1))
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if cs == 0 else (GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if cs == 3 else GeometryInstance3D.SHADOW_CASTING_SETTING_ON)
 
-	var mats: Array = rend.get("materials", [])
-	for i in range(min(mats.size(), mi.mesh.get_surface_count())):
-		var mr = mats[i]
-		if mr is Dictionary and mat_cache.has(str(mr.get("guid", ""))):
-			mi.set_surface_override_material(i, load(mat_cache[str(mr["guid"])]))
-
 	var lm_idx := int(rend.get("lightmapIndex", -1))
 	var st: Array = rend.get("lightmapST", [1, 1, 0, 0])
 	if lm_idx < 0 and current_scene_name != "" and lm_overrides.has(current_scene_name):
@@ -511,11 +521,22 @@ func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String 
 			var ov: Dictionary = smap[node_name]
 			lm_idx = int(ov.get("index", -1))
 			st = ov.get("st", [1, 1, 0, 0])
-	if lm_idx >= 0 and lm_idx < 65534:
-		mi.set_instance_shader_parameter("lightmap_index", float(lm_idx))
-		mi.set_instance_shader_parameter("lightmap_st", Vector4(st[0], st[1], st[2], st[3]))
-	else:
-		mi.set_instance_shader_parameter("lightmap_index", -1.0)
+
+	var has_lm := lm_idx >= 0 and lm_idx < current_scene_lm_lights.size() and current_scene_lm_lights[lm_idx] != null
+	var mats: Array = rend.get("materials", [])
+	for i in range(min(mats.size(), mi.mesh.get_surface_count())):
+		var mr = mats[i]
+		if mr is Dictionary and mat_cache.has(str(mr.get("guid", ""))):
+			var base_mat: Material = load(mat_cache[str(mr["guid"])])
+			if has_lm and base_mat is ShaderMaterial:
+				var lm_mat: ShaderMaterial = base_mat.duplicate()
+				lm_mat.set_shader_parameter("has_lightmap", 1.0)
+				lm_mat.set_shader_parameter("lightmap_st", Vector4(st[0], st[1], st[2], st[3]))
+				lm_mat.set_shader_parameter("lm_light_tex", current_scene_lm_lights[lm_idx])
+				lm_mat.set_shader_parameter("lm_dir_tex", current_scene_lm_dirs[lm_idx])
+				mi.set_surface_override_material(i, lm_mat)
+			else:
+				mi.set_surface_override_material(i, base_mat)
 	return mi
 
 func _add_light(n: Node3D, c: Dictionary) -> void:
