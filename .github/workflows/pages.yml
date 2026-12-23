@@ -1,0 +1,84 @@
+name: Build and Deploy How to Fish (Godot 4.8 Web) to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Godot version
+        id: godot_ver
+        run: |
+          VER=$(tr -d '[:space:]' < game/GODOT_VERSION)
+          TPL_DIR=$(echo "$VER" | sed 's/-/./')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tpl_dir=$TPL_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Godot binary and web export templates
+        id: cache_godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/godot
+            ~/.local/share/godot/export_templates/${{ steps.godot_ver.outputs.tpl_dir }}
+          key: godot-web-${{ steps.godot_ver.outputs.version }}-v1
+
+      - name: Download Godot Linux binary and web_nothreads templates
+        if: steps.cache_godot.outputs.cache-hit != 'true'
+        run: |
+          VER="${{ steps.godot_ver.outputs.version }}"
+          TPL_DIR="${{ steps.godot_ver.outputs.tpl_dir }}"
+          mkdir -p ~/.local/bin "$HOME/.local/share/godot/export_templates/$TPL_DIR" /tmp/godot_dl
+          curl -fSL -o /tmp/godot_dl/godot.zip "https://github.com/godotengine/godot/releases/download/${VER}/Godot_v${VER}_linux.x86_64.zip"
+          unzip -o /tmp/godot_dl/godot.zip -d /tmp/godot_dl
+          mv /tmp/godot_dl/Godot_v${VER}_linux.x86_64 ~/.local/bin/godot
+          chmod +x ~/.local/bin/godot
+          curl -fSL -o /tmp/godot_dl/templates.tpz "https://github.com/godotengine/godot/releases/download/${VER}/Godot_v${VER}_export_templates.tpz"
+          unzip -j /tmp/godot_dl/templates.tpz \
+            "templates/web_nothreads_release.zip" \
+            "templates/web_nothreads_debug.zip" \
+            "templates/version.txt" \
+            -d "$HOME/.local/share/godot/export_templates/$TPL_DIR"
+          rm -rf /tmp/godot_dl
+
+      - name: Import and export Godot Web build
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          godot --version
+          mkdir -p _site
+          godot --headless --path game --import
+          godot --headless --path game --export-release "Web" ../_site/index.html
+          touch _site/.nojekyll
+          ls -lh _site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
