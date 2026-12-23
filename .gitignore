@@ -1,5 +1,8 @@
-game/.godot/
+rip/
+game/
 build/
-_site/
-*.log
+*.tmp
+__pycache__/
+*.pyc
 .DS_Store
+Thumbs.db
