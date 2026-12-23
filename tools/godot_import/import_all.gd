@@ -1,0 +1,641 @@
+extends SceneTree
+
+const RIP_JSON := "c:/Users/xiaos/Documents/※Game/lets-fishing/rip/json"
+const GAME_RIPPED := "res://ripped"
+const LightmapSetScript := preload("res://runtime/lightmap_set.gd")
+
+var asset_by_guid: Dictionary = {}
+var asset_by_rel: Dictionary = {}
+var lm_overrides: Dictionary = {}
+var current_scene_name: String = ""
+var mesh_cache: Dictionary = {}
+var mat_cache: Dictionary = {}
+var shader_cache: Dictionary = {}
+
+func _init() -> void:
+	var t0 := Time.get_ticks_msec()
+	print("=== HTF Godot 4.8 Importer START ===")
+	_ensure_dirs()
+	var ap: Dictionary = _load_json(RIP_JSON + "/asset_paths.json")
+	asset_by_guid = ap.get("byGuid", {})
+	asset_by_rel = ap.get("byRel", {})
+	lm_overrides = _load_json(RIP_JSON + "/lightmap_overrides.json")
+
+	_import_meshes()
+	_import_materials()
+	_import_anims()
+	_import_scenes()
+	_import_prefabs()
+	_import_ui()
+
+	print("=== HTF Godot 4.8 Importer DONE in %.1fs ===" % [(Time.get_ticks_msec() - t0) / 1000.0])
+	quit(0)
+
+func _ensure_dirs() -> void:
+	for sub in ["meshes", "materials", "anims", "scenes", "prefabs", "ui"]:
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(GAME_RIPPED + "/" + sub))
+
+func _load_json(abs_path: String) -> Variant:
+	var f := FileAccess.open(abs_path, FileAccess.READ)
+	if f == null:
+		return {}
+	var txt := f.get_as_text()
+	f.close()
+	var j := JSON.new()
+	if j.parse(txt) != OK:
+		printerr("JSON parse error: ", abs_path, " -> ", j.get_error_message())
+		return {}
+	return j.data
+
+func _shader_for_unity_name(sname: String) -> Shader:
+	var map := {
+		"Universal Render Pipeline/Lit": "res://shaders/ported/URP_Lit.gdshader",
+		"Universal Render Pipeline/Unlit": "res://shaders/ported/URP_Unlit.gdshader",
+		"Shader Graphs/DefaultShader": "res://shaders/ported/DefaultShader.gdshader",
+		"Shader Graphs/LevelShader": "res://shaders/ported/LevelShader.gdshader",
+		"Shader Graphs/CharacterShader": "res://shaders/ported/CharacterShader.gdshader",
+		"Shader Graphs/WaterShader": "res://shaders/ported/WaterShader.gdshader",
+		"Shader Graphs/SkyboxShader": "res://shaders/ported/SkyboxShader.gdshader",
+		"Shader Graphs/CloudSphereShader": "res://shaders/ported/CloudSphereShader.gdshader",
+		"Shader Graphs/Outline Shader": "res://shaders/ported/Outline_Shader.gdshader",
+		"Shader Graphs/Grass": "res://shaders/ported/Grass.gdshader",
+		"Shader Graphs/WindyDefault": "res://shaders/ported/WindyDefault.gdshader",
+		"Shader Graphs/WindyDecorations": "res://shaders/ported/WindyDefault.gdshader",
+		"Shader Graphs/BoatShader": "res://shaders/ported/BoatShader.gdshader",
+		"Shader Graphs/FlagShader": "res://shaders/ported/FlagShader.gdshader",
+		"Shader Graphs/DefaultMoving": "res://shaders/ported/DefaultShader.gdshader",
+		"Shader Graphs/GlassShader": "res://shaders/ported/GlassShader.gdshader",
+		"Shader Graphs/CookableGlassShader": "res://shaders/ported/GlassShader.gdshader",
+	}
+	var path: String = map.get(sname, "res://shaders/ported/Placeholder.gdshader")
+	if not shader_cache.has(path):
+		shader_cache[path] = load(path)
+	return shader_cache[path]
+
+func _import_meshes() -> void:
+	var dir_path := RIP_JSON + "/meshes"
+	var idx: Dictionary = _load_json(dir_path + "/_index.json")
+	var count := 0
+	var errs := 0
+	for key in idx.keys():
+		var meta: Dictionary = _load_json("%s/%s.json" % [dir_path, key])
+		if meta.is_empty():
+			continue
+		var bin_f := FileAccess.open("%s/%s" % [dir_path, str(meta["bin"])], FileAccess.READ)
+		if bin_f == null:
+			errs += 1
+			continue
+		var raw: PackedByteArray = bin_f.get_buffer(bin_f.get_length())
+		bin_f.close()
+
+		var segs: Dictionary = meta.get("segments", {})
+		if not segs.has("pos") or not segs.has("indices"):
+			continue
+
+		var pos_arr := _read_vec3(raw, segs["pos"])
+		var norm_arr := _read_vec3(raw, segs["normal"]) if segs.has("normal") else PackedVector3Array()
+		var tan_arr := _read_f32(raw, segs["tangent"]) if segs.has("tangent") else PackedFloat32Array()
+		var col_arr := _read_color(raw, segs["color"]) if segs.has("color") else PackedColorArray()
+		var uv0_arr := _read_vec2(raw, segs["uv0"]) if segs.has("uv0") else PackedVector2Array()
+		var uv1_arr := _read_vec2(raw, segs["uv1"]) if segs.has("uv1") else PackedVector2Array()
+		var joints_arr := _read_i32(raw, segs["joints"]) if segs.has("joints") else PackedInt32Array()
+		var weights_arr := _read_f32(raw, segs["weights"]) if segs.has("weights") else PackedFloat32Array()
+		var all_idx := _read_i32(raw, segs["indices"])
+
+		var am := ArrayMesh.new()
+		am.resource_name = str(meta.get("name", key))
+		var submeshes: Array = meta.get("subMeshes", [])
+		if submeshes.is_empty():
+			submeshes = [{"firstIndex": 0, "indexCount": all_idx.size(), "topology": 0}]
+
+		var vcount := pos_arr.size()
+		for sm in submeshes:
+			if int(sm.get("topology", 0)) != 0:
+				continue
+			var first_i := int(sm.get("firstIndex", 0))
+			var icount := int(sm.get("indexCount", 0))
+			if icount <= 0 or first_i + icount > all_idx.size():
+				continue
+			var sub_idx := all_idx.slice(first_i, first_i + icount)
+			var arrays := []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = pos_arr
+			if norm_arr.size() == vcount:
+				arrays[Mesh.ARRAY_NORMAL] = norm_arr
+			if tan_arr.size() == vcount * 4:
+				arrays[Mesh.ARRAY_TANGENT] = tan_arr
+			if col_arr.size() == vcount:
+				arrays[Mesh.ARRAY_COLOR] = col_arr
+			if uv0_arr.size() == vcount:
+				arrays[Mesh.ARRAY_TEX_UV] = uv0_arr
+			if uv1_arr.size() == vcount:
+				arrays[Mesh.ARRAY_TEX_UV2] = uv1_arr
+			if joints_arr.size() == vcount * 4 and weights_arr.size() == vcount * 4:
+				arrays[Mesh.ARRAY_BONES] = joints_arr
+				arrays[Mesh.ARRAY_WEIGHTS] = weights_arr
+			arrays[Mesh.ARRAY_INDEX] = sub_idx
+			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+
+		if am.get_surface_count() > 0:
+			var out_p := "%s/meshes/%s.res" % [GAME_RIPPED, key]
+			if ResourceSaver.save(am, out_p) == OK:
+				mesh_cache[key] = out_p
+				count += 1
+			else:
+				errs += 1
+	print("Imported meshes: %d (errors: %d)" % [count, errs])
+
+func _read_f32(raw: PackedByteArray, seg: Dictionary) -> PackedFloat32Array:
+	var off := int(seg["offset"])
+	var bsz := int(seg["bytes"])
+	return raw.slice(off, off + bsz).to_float32_array()
+
+func _read_i32(raw: PackedByteArray, seg: Dictionary) -> PackedInt32Array:
+	var off := int(seg["offset"])
+	var bsz := int(seg["bytes"])
+	return raw.slice(off, off + bsz).to_int32_array()
+
+func _read_vec2(raw: PackedByteArray, seg: Dictionary) -> PackedVector2Array:
+	var f := _read_f32(raw, seg)
+	var n := f.size() / 2
+	var out := PackedVector2Array()
+	out.resize(n)
+	for i in range(n):
+		out[i] = Vector2(f[i * 2], f[i * 2 + 1])
+	return out
+
+func _read_vec3(raw: PackedByteArray, seg: Dictionary) -> PackedVector3Array:
+	var f := _read_f32(raw, seg)
+	var n := f.size() / 3
+	var out := PackedVector3Array()
+	out.resize(n)
+	for i in range(n):
+		out[i] = Vector3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2])
+	return out
+
+func _read_color(raw: PackedByteArray, seg: Dictionary) -> PackedColorArray:
+	var f := _read_f32(raw, seg)
+	var n := f.size() / 4
+	var out := PackedColorArray()
+	out.resize(n)
+	for i in range(n):
+		out[i] = Color(f[i * 4], f[i * 4 + 1], f[i * 4 + 2], f[i * 4 + 3])
+	return out
+
+func _strip_u(name: String) -> String:
+	return name.substr(1) if name.begins_with("_") else name
+
+func _import_materials() -> void:
+	var dir_path := RIP_JSON + "/materials"
+	var idx: Dictionary = _load_json(dir_path + "/_index.json")
+	var count := 0
+	for guid in idx.keys():
+		var md: Dictionary = _load_json("%s/%s.json" % [dir_path, guid])
+		if md.is_empty():
+			continue
+		var sname: String = str(md.get("shaderName", ""))
+		var sm := ShaderMaterial.new()
+		sm.resource_name = str(md.get("name", guid))
+		sm.shader = _shader_for_unity_name(sname)
+
+		var kws: Array = md.get("keywords", [])
+		var is_trans := kws.has("_SURFACE_TYPE_TRANSPARENT") or int(md.get("renderQueue", -1)) >= 3000
+		if is_trans:
+			sm.set_shader_parameter("Surface", 1.0)
+		if kws.has("_ALPHATEST_ON"):
+			sm.set_shader_parameter("AlphaClip", 1.0)
+
+		var floats: Dictionary = md.get("floats", {})
+		for k in floats.keys():
+			sm.set_shader_parameter(_strip_u(str(k)), float(floats[k]))
+
+		var colors: Dictionary = md.get("colors", {})
+		for k in colors.keys():
+			var uname := _strip_u(str(k))
+			if floats.has(k):
+				continue
+			var c: Array = colors[k]
+			if c.size() >= 4:
+				sm.set_shader_parameter(uname, Color(c[0], c[1], c[2], c[3]))
+
+		var texs: Dictionary = md.get("texEnvs", {})
+		for k in texs.keys():
+			var tv: Dictionary = texs[k]
+			var uname := _strip_u(str(k))
+			var sc: Array = tv.get("scale", [1.0, 1.0])
+			var of: Array = tv.get("offset", [0.0, 0.0])
+			sm.set_shader_parameter(uname + "_ST", Vector4(sc[0], sc[1], of[0], of[1]))
+			var tref = tv.get("texture")
+			if tref is Dictionary:
+				var tres := _resolve_asset(tref)
+				if tres != "" and ResourceLoader.exists(tres):
+					sm.set_shader_parameter(uname, load(tres))
+
+		var out_p := "%s/materials/%s.tres" % [GAME_RIPPED, guid]
+		if ResourceSaver.save(sm, out_p) == OK:
+			mat_cache[guid] = out_p
+			count += 1
+	print("Imported materials: %d" % count)
+
+func _resolve_asset(ref: Variant) -> String:
+	if not (ref is Dictionary):
+		return ""
+	var g := str(ref.get("guid", ""))
+	if g != "" and asset_by_guid.has(g):
+		return str(asset_by_guid[g])
+	var p := str(ref.get("path", ""))
+	if p != "" and asset_by_rel.has(p):
+		return str(asset_by_rel[p])
+	return ""
+
+func _import_anims() -> void:
+	var dir_path := RIP_JSON + "/anims"
+	var idx: Dictionary = _load_json(dir_path + "/_index.json")
+	var count := 0
+	for guid in idx.keys():
+		var ad: Dictionary = _load_json("%s/%s.json" % [dir_path, guid])
+		if ad.is_empty():
+			continue
+		var anim := Animation.new()
+		anim.resource_name = str(ad.get("name", guid))
+		anim.length = max(0.01, float(ad.get("length", 0.01)))
+		anim.loop_mode = Animation.LOOP_LINEAR if bool(ad.get("loop", false)) else Animation.LOOP_NONE
+		for c in ad.get("positions", []):
+			var tidx := anim.add_track(Animation.TYPE_POSITION_3D)
+			anim.track_set_path(tidx, NodePath(str(c["path"])))
+			for k in c.get("keys", []):
+				var v: Array = k["value"]
+				anim.position_track_insert_key(tidx, float(k["time"]), Vector3(v[0], v[1], v[2]))
+		for c in ad.get("rotations", []):
+			var tidx := anim.add_track(Animation.TYPE_ROTATION_3D)
+			anim.track_set_path(tidx, NodePath(str(c["path"])))
+			for k in c.get("keys", []):
+				var v: Array = k["value"]
+				anim.rotation_track_insert_key(tidx, float(k["time"]), Quaternion(v[0], v[1], v[2], v[3]).normalized())
+		for c in ad.get("scales", []):
+			var tidx := anim.add_track(Animation.TYPE_SCALE_3D)
+			anim.track_set_path(tidx, NodePath(str(c["path"])))
+			for k in c.get("keys", []):
+				var v: Array = k["value"]
+				anim.scale_track_insert_key(tidx, float(k["time"]), Vector3(v[0], v[1], v[2]))
+		if ResourceSaver.save(anim, "%s/anims/%s.res" % [GAME_RIPPED, guid]) == OK:
+			count += 1
+	print("Imported anims: %d" % count)
+
+func _import_scenes() -> void:
+	var dir_path := RIP_JSON + "/scenes"
+	var idx: Dictionary = _load_json(dir_path + "/_index.json")
+	var count := 0
+	for sname in idx.keys():
+		current_scene_name = str(sname)
+		var sd: Dictionary = _load_json("%s/%s.json" % [dir_path, sname])
+		if sd.is_empty():
+			continue
+		var root := _build_node_tree(sd, true)
+		var ps := PackedScene.new()
+		if ps.pack(root) == OK:
+			if ResourceSaver.save(ps, "%s/scenes/%s.tscn" % [GAME_RIPPED, sname]) == OK:
+				count += 1
+		root.free()
+	current_scene_name = ""
+	print("Imported scenes: %d" % count)
+
+func _import_prefabs() -> void:
+	var dir_path := RIP_JSON + "/prefabs"
+	var idx: Dictionary = _load_json(dir_path + "/_index.json")
+	var count := 0
+	for guid in idx.keys():
+		var pinfo: Dictionary = idx[guid]
+		var fname: String = str(pinfo["file"])
+		var pd: Dictionary = _load_json("%s/%s" % [dir_path, fname])
+		if pd.is_empty():
+			continue
+		var root := _build_node_tree(pd, false)
+		var ps := PackedScene.new()
+		if ps.pack(root) == OK:
+			var out_name := fname.get_basename()
+			if ResourceSaver.save(ps, "%s/prefabs/%s.tscn" % [GAME_RIPPED, out_name]) == OK:
+				count += 1
+		root.free()
+	print("Imported prefabs: %d" % count)
+
+func _build_node_tree(data: Dictionary, is_scene: bool) -> Node3D:
+	var root := Node3D.new()
+	root.name = str(data.get("name", "Root"))
+	var nodes_map: Dictionary = data.get("nodes", {})
+	var created: Dictionary = {}
+
+	if is_scene:
+		_add_scene_environment(root, data)
+
+	for tf_id_str in nodes_map.keys():
+		var nd: Dictionary = nodes_map[tf_id_str]
+		var n := Node3D.new()
+		n.name = _safe_node_name(str(nd.get("name", "Node")))
+		var lp: Array = nd.get("localPosition", [0, 0, 0])
+		var lr: Array = nd.get("localRotation", [0, 0, 0, 1])
+		var ls: Array = nd.get("localScale", [1, 1, 1])
+		n.position = Vector3(lp[0], lp[1], lp[2])
+		n.quaternion = Quaternion(lr[0], lr[1], lr[2], lr[3]).normalized()
+		n.scale = Vector3(ls[0], ls[1], ls[2])
+		n.visible = bool(nd.get("active", true))
+		n.set_meta("unity_tf_id", int(nd.get("tfID", 0)))
+		n.set_meta("unity_layer", int(nd.get("layer", 0)))
+		n.set_meta("unity_tag", str(nd.get("tag", "Untagged")))
+		_attach_components(n, nd)
+		created[str(tf_id_str)] = n
+
+	# Link hierarchy
+	for tf_id_str in nodes_map.keys():
+		var nd: Dictionary = nodes_map[tf_id_str]
+		var n: Node = created[str(tf_id_str)]
+		var fid := str(int(nd.get("fatherID", 0)))
+		if fid != "0" and created.has(fid):
+			created[fid].add_child(n)
+		else:
+			root.add_child(n)
+
+	_set_owner_recursive(root, root)
+	return root
+
+func _add_scene_environment(root: Node3D, data: Dictionary) -> void:
+	var rs: Dictionary = data.get("renderSettings", {})
+	var lm_set: Node = LightmapSetScript.new()
+	lm_set.name = "LightmapSet"
+	lm_set.fog_enabled = bool(rs.get("fog", true))
+	lm_set.fog_mode = int(rs.get("fogMode", 3))
+	var fc: Array = rs.get("fogColor", [0.545, 0.78, 1.0, 1.0])
+	lm_set.fog_color = Color(fc[0], fc[1], fc[2], fc[3])
+	lm_set.fog_density = float(rs.get("fogDensity", 0.01))
+	lm_set.fog_start = float(rs.get("linearFogStart", 0.0))
+	lm_set.fog_end = float(rs.get("linearFogEnd", 300.0))
+	var ambient_mode := int(rs.get("ambientMode", 0))
+	if ambient_mode == 0:
+		# Unity Skybox GI produces bright sky-tinted ambient light
+		lm_set.ambient_sky = Color(0.42, 0.64, 0.92, 1.0)
+		lm_set.ambient_equator = Color(0.50, 0.66, 0.82, 1.0)
+		lm_set.ambient_ground = Color(0.28, 0.34, 0.38, 1.0)
+	else:
+		var asky: Array = rs.get("ambientSkyColor", [0.212, 0.227, 0.259, 1.0])
+		var aeq: Array = rs.get("ambientEquatorColor", [0.114, 0.125, 0.133, 1.0])
+		var agr: Array = rs.get("ambientGroundColor", [0.047, 0.043, 0.035, 1.0])
+		lm_set.ambient_sky = Color(asky[0], asky[1], asky[2], asky[3])
+		lm_set.ambient_equator = Color(aeq[0], aeq[1], aeq[2], aeq[3])
+		lm_set.ambient_ground = Color(agr[0], agr[1], agr[2], agr[3])
+	lm_set.ambient_intensity = float(rs.get("ambientIntensity", 1.0))
+
+	var lms: Array = data.get("lightmaps", [])
+	for lm in lms:
+		var lp_rel := str(lm.get("light", ""))
+		var dp_rel := str(lm.get("dir", ""))
+		var lt_res: String = str(asset_by_rel.get(lp_rel, ""))
+		var dt_res: String = str(asset_by_rel.get(dp_rel, ""))
+		lm_set.lightmap_lights.append(load(lt_res) if lt_res != "" and ResourceLoader.exists(lt_res) else null)
+		lm_set.lightmap_dirs.append(load(dt_res) if dt_res != "" and ResourceLoader.exists(dt_res) else null)
+	root.add_child(lm_set)
+
+	var we := WorldEnvironment.new()
+	we.name = "WorldEnvironment"
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	var sky := Sky.new()
+	var sb_ref = rs.get("skyboxMaterial")
+	if sb_ref is Dictionary and mat_cache.has(str(sb_ref.get("guid", ""))):
+		sky.sky_material = load(mat_cache[str(sb_ref["guid"])])
+	else:
+		var sm := ShaderMaterial.new()
+		sm.shader = load("res://shaders/ported/SkyboxShader.gdshader")
+		sky.sky_material = sm
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.0, 0.0, 0.0) # Handled explicitly in ported shaders via lightmaps + ambient globals
+	env.ambient_light_energy = 0.0
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env.glow_enabled = true
+	env.glow_intensity = 0.25
+	env.glow_bloom = 0.08
+	we.environment = env
+	root.add_child(we)
+
+func _attach_components(n: Node3D, nd: Dictionary) -> void:
+	var comps: Array = nd.get("components", [])
+	var mesh_filter: Dictionary = {}
+	var mesh_renderer: Dictionary = {}
+	var skinned: Dictionary = {}
+	var monos: Array = []
+	var layer_bit: int = 1 << clampi(int(nd.get("layer", 0)), 0, 31)
+
+	for c in comps:
+		var cid := int(c.get("classID", 0))
+		if cid == 33:
+			mesh_filter = c
+		elif cid == 23:
+			mesh_renderer = c
+		elif cid == 137:
+			skinned = c
+		elif cid == 114:
+			monos.append(c)
+		elif cid == 108:
+			_add_light(n, c)
+		elif cid == 20:
+			_add_camera(n, c)
+		elif cid == 82:
+			_add_audio(n, c)
+		elif cid in [65, 135, 136]:
+			_add_simple_collider(n, c, layer_bit)
+
+	if not mesh_filter.is_empty() and not mesh_renderer.is_empty():
+		var mi := _make_mesh_instance(mesh_filter.get("mesh"), mesh_renderer, str(nd.get("name", "")))
+		if mi != null:
+			n.add_child(mi)
+	elif not skinned.is_empty():
+		var mi := _make_mesh_instance(skinned.get("mesh"), skinned, str(nd.get("name", "")))
+		if mi != null:
+			n.add_child(mi)
+
+	if not monos.is_empty():
+		n.set_meta("unity_components", monos)
+
+func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String = "") -> MeshInstance3D:
+	if not (mesh_ref is Dictionary):
+		return null
+	var key := "%s_%d" % [str(mesh_ref.get("guid", "")), int(mesh_ref.get("fileID", 0))]
+	if not mesh_cache.has(key):
+		return null
+	var mi := MeshInstance3D.new()
+	mi.name = "Mesh"
+	var full_mesh: ArrayMesh = load(mesh_cache[key])
+	var is_combined := full_mesh.resource_name.begins_with("Combined Mesh")
+	var sbi: Dictionary = rend.get("staticBatchInfo", {})
+	var first_sm := int(sbi.get("firstSubMesh", 0))
+	var sm_count := int(sbi.get("subMeshCount", 0))
+
+	if is_combined and sm_count > 0 and first_sm < full_mesh.get_surface_count():
+		# Static-batched mesh is already in world space; slice only this renderer's submeshes and place at world identity
+		var sliced := ArrayMesh.new()
+		sliced.resource_name = node_name + "_batch"
+		for si in range(first_sm, min(first_sm + sm_count, full_mesh.get_surface_count())):
+			sliced.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, full_mesh.surface_get_arrays(si))
+		mi.mesh = sliced
+		mi.top_level = true
+		mi.transform = Transform3D.IDENTITY
+	else:
+		mi.mesh = full_mesh
+		if is_combined:
+			mi.top_level = true
+			mi.transform = Transform3D.IDENTITY
+
+	mi.visible = bool(rend.get("enabled", true))
+	var cs := int(rend.get("castShadows", 1))
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if cs == 0 else (GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if cs == 3 else GeometryInstance3D.SHADOW_CASTING_SETTING_ON)
+
+	var mats: Array = rend.get("materials", [])
+	for i in range(min(mats.size(), mi.mesh.get_surface_count())):
+		var mr = mats[i]
+		if mr is Dictionary and mat_cache.has(str(mr.get("guid", ""))):
+			mi.set_surface_override_material(i, load(mat_cache[str(mr["guid"])]))
+
+	var lm_idx := int(rend.get("lightmapIndex", -1))
+	var st: Array = rend.get("lightmapST", [1, 1, 0, 0])
+	if lm_idx < 0 and current_scene_name != "" and lm_overrides.has(current_scene_name):
+		var smap: Dictionary = lm_overrides[current_scene_name]
+		if smap.has(node_name):
+			var ov: Dictionary = smap[node_name]
+			lm_idx = int(ov.get("index", -1))
+			st = ov.get("st", [1, 1, 0, 0])
+	if lm_idx >= 0 and lm_idx < 65534:
+		mi.set_instance_shader_parameter("lightmap_index", float(lm_idx))
+		mi.set_instance_shader_parameter("lightmap_st", Vector4(st[0], st[1], st[2], st[3]))
+	else:
+		mi.set_instance_shader_parameter("lightmap_index", -1.0)
+	return mi
+
+func _add_light(n: Node3D, c: Dictionary) -> void:
+	var lm_mode := int(c.get("lightmapping", 4))
+	# Skip Baked (2) lights since their contribution is already in EXR lightmaps
+	if lm_mode == 2:
+		return
+	var lt := int(c.get("lightType", 2))
+	var col_a: Array = c.get("color", [1, 1, 1, 1])
+	var col := Color(col_a[0], col_a[1], col_a[2])
+	var intensity := float(c.get("intensity", 1.0))
+	var light: Light3D
+	if lt == 1:
+		light = DirectionalLight3D.new()
+		light.light_energy = intensity * 0.85
+		light.shadow_enabled = int(c.get("shadowType", 0)) > 0
+	elif lt == 0:
+		var sl := SpotLight3D.new()
+		sl.spot_range = float(c.get("range", 10.0))
+		sl.spot_angle = float(c.get("spotAngle", 30.0)) * 0.5
+		sl.light_energy = intensity
+		light = sl
+	else:
+		var ol := OmniLight3D.new()
+		ol.omni_range = float(c.get("range", 10.0))
+		ol.light_energy = intensity
+		light = ol
+	light.name = "Light"
+	light.light_color = col
+	light.visible = bool(c.get("enabled", true))
+	n.add_child(light)
+
+func _add_camera(n: Node3D, c: Dictionary) -> void:
+	var cam := Camera3D.new()
+	cam.name = "Camera"
+	cam.fov = float(c.get("fov", 60.0))
+	cam.near = max(0.05, float(c.get("near", 0.3)))
+	cam.far = float(c.get("far", 1000.0))
+	cam.keep_aspect = Camera3D.KEEP_HEIGHT
+	cam.current = false
+	n.add_child(cam)
+
+func _add_audio(n: Node3D, c: Dictionary) -> void:
+	var asp := AudioStreamPlayer3D.new()
+	asp.name = "Audio"
+	var cres := _resolve_asset(c.get("clip"))
+	if cres != "" and ResourceLoader.exists(cres):
+		asp.stream = load(cres)
+	asp.max_distance = float(c.get("maxDistance", 500.0))
+	asp.autoplay = false
+	n.add_child(asp)
+
+func _add_simple_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
+	var cid := int(c.get("classID", 0))
+	var body: CollisionObject3D = Area3D.new() if bool(c.get("isTrigger", false)) else StaticBody3D.new()
+	body.name = "Trigger" if bool(c.get("isTrigger", false)) else "Collider"
+	body.collision_layer = layer_bit
+	body.collision_mask = layer_bit
+	var cs := CollisionShape3D.new()
+	var ctr: Array = c.get("center", [0, 0, 0])
+	cs.position = Vector3(ctr[0], ctr[1], ctr[2])
+	if cid == 65:
+		var sh := BoxShape3D.new()
+		var sz: Array = c.get("size", [1, 1, 1])
+		sh.size = Vector3(abs(sz[0]), abs(sz[1]), abs(sz[2]))
+		cs.shape = sh
+	elif cid == 135:
+		var sh := SphereShape3D.new()
+		sh.radius = max(0.01, float(c.get("radius", 0.5)))
+		cs.shape = sh
+	elif cid == 136:
+		var sh := CapsuleShape3D.new()
+		sh.radius = max(0.01, float(c.get("radius", 0.5)))
+		sh.height = max(sh.radius * 2.0, float(c.get("height", 2.0)))
+		cs.shape = sh
+	body.add_child(cs)
+	n.add_child(body)
+
+func _import_ui() -> void:
+	var dir_path := RIP_JSON + "/ui/canvases"
+	var idx: Dictionary = _load_json(dir_path + "/_index.json")
+	var count := 0
+	for cname in idx.keys():
+		var cd: Dictionary = _load_json("%s/%s.json" % [dir_path, cname])
+		if cd.is_empty():
+			continue
+		var root := Control.new()
+		root.name = _safe_node_name(cname)
+		root.set_anchors_preset(Control.PRESET_FULL_RECT)
+		var nodes_map: Dictionary = cd.get("nodes", {})
+		var created: Dictionary = {}
+		for tid in nodes_map.keys():
+			var nd: Dictionary = nodes_map[tid]
+			var ctrl := Control.new()
+			ctrl.name = _safe_node_name(str(nd.get("name", "UI")))
+			ctrl.visible = bool(nd.get("active", true))
+			var rect = nd.get("rect")
+			if rect is Dictionary:
+				var amin: Array = rect.get("anchorMin", [0.5, 0.5])
+				var amax: Array = rect.get("anchorMax", [0.5, 0.5])
+				# Unity anchor Y is bottom-up; Godot anchor Y is top-down
+				ctrl.anchor_left = float(amin[0])
+				ctrl.anchor_right = float(amax[0])
+				ctrl.anchor_top = 1.0 - float(amax[1])
+				ctrl.anchor_bottom = 1.0 - float(amin[1])
+			ctrl.set_meta("unity_components", nd.get("components", []))
+			created[str(tid)] = ctrl
+		var root_id := str(int(cd.get("rootID", 0)))
+		for tid in nodes_map.keys():
+			var nd: Dictionary = nodes_map[tid]
+			var fid := str(int(nd.get("fatherID", 0)))
+			if tid == root_id or not created.has(fid):
+				root.add_child(created[tid])
+			else:
+				created[fid].add_child(created[tid])
+		_set_owner_recursive(root, root)
+		var ps := PackedScene.new()
+		if ps.pack(root) == OK:
+			if ResourceSaver.save(ps, "%s/ui/%s.tscn" % [GAME_RIPPED, cname]) == OK:
+				count += 1
+		root.free()
+	print("Imported UI canvases: %d" % count)
+
+func _safe_node_name(s: String) -> String:
+	var out := s.replace("/", "_").replace(":", "_").replace(".", "_").replace("@", "_").replace("\"", "_")
+	return out if out != "" else "Node"
+
+func _set_owner_recursive(node: Node, owner_node: Node) -> void:
+	for ch in node.get_children():
+		ch.owner = owner_node
+		_set_owner_recursive(ch, owner_node)
