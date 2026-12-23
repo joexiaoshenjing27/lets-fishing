@@ -138,7 +138,7 @@ func _import_meshes() -> void:
 
 		if am.get_surface_count() > 0:
 			var out_p := "%s/meshes/%s.res" % [GAME_RIPPED, key]
-			if ResourceSaver.save(am, out_p) == OK:
+			if ResourceSaver.save(am, out_p, ResourceSaver.FLAG_COMPRESS) == OK:
 				mesh_cache[key] = out_p
 				count += 1
 			else:
@@ -471,12 +471,20 @@ func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String 
 	var sm_count := int(sbi.get("subMeshCount", 0))
 
 	if is_combined and sm_count > 0 and first_sm < full_mesh.get_surface_count():
-		# Static-batched mesh is already in world space; slice only this renderer's submeshes and place at world identity
+		# Save vertex-compacted sliced static-batched mesh as compressed binary .res
+		var slice_key := "%s_%s_%d_%d" % [current_scene_name, _safe_node_name(node_name), first_sm, sm_count]
+		var slice_path := "%s/meshes/sliced_%s.res" % [GAME_RIPPED, slice_key]
 		var sliced := ArrayMesh.new()
 		sliced.resource_name = node_name + "_batch"
 		for si in range(first_sm, min(first_sm + sm_count, full_mesh.get_surface_count())):
-			sliced.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, full_mesh.surface_get_arrays(si))
-		mi.mesh = sliced
+			var comp := _compact_surface_arrays(full_mesh.surface_get_arrays(si))
+			if not comp.is_empty():
+				sliced.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, comp)
+		if sliced.get_surface_count() > 0:
+			ResourceSaver.save(sliced, slice_path, ResourceSaver.FLAG_COMPRESS)
+			mi.mesh = load(slice_path)
+		else:
+			mi.mesh = full_mesh
 		mi.top_level = true
 		mi.transform = Transform3D.IDENTITY
 	else:
@@ -630,6 +638,59 @@ func _import_ui() -> void:
 				count += 1
 		root.free()
 	print("Imported UI canvases: %d" % count)
+
+func _compact_surface_arrays(arr: Array) -> Array:
+	if arr.size() < Mesh.ARRAY_MAX or arr[Mesh.ARRAY_VERTEX] == null or arr[Mesh.ARRAY_INDEX] == null:
+		return []
+	var old_idx: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+	if old_idx.is_empty():
+		return []
+	var remap: Dictionary = {}
+	var used: PackedInt32Array = PackedInt32Array()
+	var new_idx := PackedInt32Array()
+	new_idx.resize(old_idx.size())
+	for i in range(old_idx.size()):
+		var ov := old_idx[i]
+		var nv: int = remap.get(ov, -1)
+		if nv == -1:
+			nv = used.size()
+			remap[ov] = nv
+			used.append(ov)
+		new_idx[i] = nv
+
+	var n := used.size()
+	var out := []
+	out.resize(Mesh.ARRAY_MAX)
+	var old_v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+	var new_v := PackedVector3Array()
+	new_v.resize(n)
+	for i in range(n): new_v[i] = old_v[used[i]]
+	out[Mesh.ARRAY_VERTEX] = new_v
+
+	if arr[Mesh.ARRAY_NORMAL] != null:
+		var old_n: PackedVector3Array = arr[Mesh.ARRAY_NORMAL]
+		var new_n := PackedVector3Array(); new_n.resize(n)
+		for i in range(n): new_n[i] = old_n[used[i]]
+		out[Mesh.ARRAY_NORMAL] = new_n
+	if arr[Mesh.ARRAY_TANGENT] != null:
+		var old_t: PackedFloat32Array = arr[Mesh.ARRAY_TANGENT]
+		var new_t := PackedFloat32Array(); new_t.resize(n * 4)
+		for i in range(n):
+			var u := used[i] * 4
+			new_t[i * 4] = old_t[u]; new_t[i * 4 + 1] = old_t[u + 1]; new_t[i * 4 + 2] = old_t[u + 2]; new_t[i * 4 + 3] = old_t[u + 3]
+		out[Mesh.ARRAY_TANGENT] = new_t
+	if arr[Mesh.ARRAY_TEX_UV] != null:
+		var old_u0: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV]
+		var new_u0 := PackedVector2Array(); new_u0.resize(n)
+		for i in range(n): new_u0[i] = old_u0[used[i]]
+		out[Mesh.ARRAY_TEX_UV] = new_u0
+	if arr[Mesh.ARRAY_TEX_UV2] != null:
+		var old_u1: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV2]
+		var new_u1 := PackedVector2Array(); new_u1.resize(n)
+		for i in range(n): new_u1[i] = old_u1[used[i]]
+		out[Mesh.ARRAY_TEX_UV2] = new_u1
+	out[Mesh.ARRAY_INDEX] = new_idx
+	return out
 
 func _safe_node_name(s: String) -> String:
 	var out := s.replace("/", "_").replace(":", "_").replace(".", "_").replace("@", "_").replace("\"", "_")
