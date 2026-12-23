@@ -65,7 +65,7 @@
   </div>
   <script>
     // Default passcode SHA-256 ("howtofish")
-    const EXPECTED_HASH = "e787100c9f9e1805419283bc50284c756d108c9798862582c8122f9119263875";
+    const EXPECTED_HASH = "fb7bd4ad5372a6149df8f14016b29325a7a9d92ecfb01883f3dee46438ba67fe";
     async function sha256Hex(str) {
       const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
       return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
