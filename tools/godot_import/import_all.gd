@@ -34,7 +34,7 @@ func _init() -> void:
 	quit(0)
 
 func _ensure_dirs() -> void:
-	for sub in ["meshes", "materials", "anims", "scenes", "prefabs", "ui"]:
+	for sub in ["meshes", "materials", "anims", "scenes", "prefabs", "ui", "colliders"]:
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(GAME_RIPPED + "/" + sub))
 
 func _load_json(abs_path: String) -> Variant:
@@ -75,7 +75,9 @@ func _shader_for_unity_name(sname: String) -> Shader:
 	return shader_cache[path]
 
 func _import_meshes() -> void:
-	var dir_path := RIP_JSON + "/meshes"
+	var dir_path := RIP_JSON + "/meshes_opt"
+	if not DirAccess.dir_exists_absolute(dir_path):
+		dir_path = RIP_JSON + "/meshes"
 	var idx: Dictionary = _load_json(dir_path + "/_index.json")
 	var count := 0
 	var errs := 0
@@ -457,6 +459,8 @@ func _attach_components(n: Node3D, nd: Dictionary) -> void:
 			_add_audio(n, c)
 		elif cid in [65, 135, 136]:
 			_add_simple_collider(n, c, layer_bit)
+		elif cid == 64:
+			_add_mesh_collider(n, c, layer_bit)
 
 	if not mesh_filter.is_empty() and not mesh_renderer.is_empty():
 		var mi := _make_mesh_instance(mesh_filter.get("mesh"), mesh_renderer, str(nd.get("name", "")))
@@ -610,6 +614,43 @@ func _add_simple_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
 		sh.radius = max(0.01, float(c.get("radius", 0.5)))
 		sh.height = max(sh.radius * 2.0, float(c.get("height", 2.0)))
 		cs.shape = sh
+	body.add_child(cs)
+	n.add_child(body)
+
+func _add_mesh_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
+	if not bool(c.get("enabled", true)):
+		return
+	var mesh_ref = c.get("mesh")
+	if not (mesh_ref is Dictionary):
+		return
+	var key := "%s_%d" % [str(mesh_ref.get("guid", "")), int(mesh_ref.get("fileID", 0))]
+	if not mesh_cache.has(key):
+		return
+	var m: ArrayMesh = load(mesh_cache[key])
+	if m == null or m.get_surface_count() == 0:
+		return
+	var is_trig := bool(c.get("isTrigger", false))
+	var is_convex := bool(c.get("convex", false))
+	var kind_tag := "cvx" if (is_convex or is_trig) else "tri"
+	var col_path := "%s/colliders/%s_%s.res" % [GAME_RIPPED, key, kind_tag]
+	var sh: Shape3D = null
+	if ResourceLoader.exists(col_path):
+		sh = load(col_path)
+	else:
+		sh = m.create_convex_shape(true, true) if (is_convex or is_trig) else m.create_trimesh_shape()
+		if sh is ConcavePolygonShape3D:
+			sh.backface_collision = true
+		if sh != null:
+			ResourceSaver.save(sh, col_path, ResourceSaver.FLAG_COMPRESS)
+			sh = load(col_path)
+	if sh == null:
+		return
+	var body: CollisionObject3D = Area3D.new() if is_trig else StaticBody3D.new()
+	body.name = "MeshTrigger" if is_trig else "MeshCollider"
+	body.collision_layer = layer_bit | 1
+	body.collision_mask = layer_bit | 1
+	var cs := CollisionShape3D.new()
+	cs.shape = sh
 	body.add_child(cs)
 	n.add_child(body)
 
