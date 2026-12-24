@@ -113,6 +113,26 @@ func _import_meshes() -> void:
 			submeshes = [{"firstIndex": 0, "indexCount": all_idx.size(), "topology": 0}]
 
 		var vcount := pos_arr.size()
+		# Godot 4 front faces are CW: cross(v1-v0, v2-v0).dot(normal) < 0.
+		# Flip any CCW triangles so every mesh renders right-side-out under cull_back!
+		if norm_arr.size() == vcount and all_idx.size() >= 3:
+			var sample_n := mini(all_idx.size() / 3, 64)
+			var ccw_votes := 0
+			for ti in range(sample_n):
+				var i0 := all_idx[ti * 3]
+				var i1 := all_idx[ti * 3 + 1]
+				var i2 := all_idx[ti * 3 + 2]
+				if i0 < vcount and i1 < vcount and i2 < vcount:
+					var fn := (pos_arr[i1] - pos_arr[i0]).cross(pos_arr[i2] - pos_arr[i0])
+					var vn := norm_arr[i0] + norm_arr[i1] + norm_arr[i2]
+					if fn.dot(vn) > 0.0:
+						ccw_votes += 1
+			if ccw_votes > sample_n / 2:
+				for ti in range(all_idx.size() / 3):
+					var tmp := all_idx[ti * 3 + 1]
+					all_idx[ti * 3 + 1] = all_idx[ti * 3 + 2]
+					all_idx[ti * 3 + 2] = tmp
+
 		for sm in submeshes:
 			if int(sm.get("topology", 0)) != 0:
 				continue
