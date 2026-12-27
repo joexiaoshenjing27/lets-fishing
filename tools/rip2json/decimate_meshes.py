@@ -19,19 +19,12 @@ DST_DIR = r"c:\Users\xiaos\Documents\※Game\lets-fishing\rip\json\meshes_opt"
 def target_ratio(name: str, tris: int) -> float:
     lname = name.lower()
     if "water" in lname:
-        # 8,378 tris per ocean tile -> ~500 tris (6%)
+        # 8,378 tris per ocean tile -> ~500 tris (6%) for blazing WebGL2 ocean perf
         return max(0.06, 500.0 / max(1, tris))
     if "cloud" in lname:
         return max(0.15, 250.0 / max(1, tris))
-    if "combined mesh" in lname or "island" in lname or "dock" in lname or "sliceofbice" in lname or "lighthouse" in lname:
-        # Keep terrain, docks, and hero boats solid with zero holes
-        return 0.55 if tris > 2500 else 0.75
-    if tris > 12000:
-        return 0.32
-    if tris > 4000:
-        return 0.42
-    if tris > 1200:
-        return 0.55
+    # Preserve 100% original crisp silhouettes for all islands, buildings,
+    # lighthouses, docks, boats, weapons, rods, NPCs, creatures, and props!
     return 1.0
 
 

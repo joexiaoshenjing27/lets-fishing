@@ -13,6 +13,7 @@ var current_scene_lm_dirs: Array = []
 var mesh_cache: Dictionary = {}
 var mat_cache: Dictionary = {}
 var shader_cache: Dictionary = {}
+var collider_cache: Dictionary = {}
 
 func _init() -> void:
 	var t0 := Time.get_ticks_msec()
@@ -68,6 +69,9 @@ func _shader_for_unity_name(sname: String) -> Shader:
 		"Shader Graphs/DefaultMoving": "res://shaders/ported/DefaultShader.gdshader",
 		"Shader Graphs/GlassShader": "res://shaders/ported/GlassShader.gdshader",
 		"Shader Graphs/CookableGlassShader": "res://shaders/ported/GlassShader.gdshader",
+		"Custom/DepthMaskShader": "res://shaders/ported/DepthMask.gdshader",
+		"Shader Graphs/LavaShader": "res://shaders/ported/LavaShader.gdshader",
+		"Shader Graphs/LavaballShader": "res://shaders/ported/LavaShader.gdshader",
 	}
 	var path: String = map.get(sname, "res://shaders/ported/Placeholder.gdshader")
 	if not shader_cache.has(path):
@@ -115,24 +119,38 @@ func _import_meshes() -> void:
 		var vcount := pos_arr.size()
 		# Godot 4 front faces are CW: cross(v1-v0, v2-v0).dot(normal) < 0.
 		# Flip any CCW triangles so every mesh renders right-side-out under cull_back!
-		if norm_arr.size() == vcount and all_idx.size() >= 3:
-			var sample_n := mini(all_idx.size() / 3, 64)
-			var ccw_votes := 0
-			for ti in range(sample_n):
-				var i0 := all_idx[ti * 3]
-				var i1 := all_idx[ti * 3 + 1]
-				var i2 := all_idx[ti * 3 + 2]
-				if i0 < vcount and i1 < vcount and i2 < vcount:
-					var fn := (pos_arr[i1] - pos_arr[i0]).cross(pos_arr[i2] - pos_arr[i0])
-					var vn := norm_arr[i0] + norm_arr[i1] + norm_arr[i2]
-					if fn.dot(vn) > 0.0:
-						ccw_votes += 1
-			if ccw_votes > sample_n / 2:
-				for ti in range(all_idx.size() / 3):
+		if all_idx.size() >= 3:
+			var tri_total := all_idx.size() / 3
+			var need_flip := false
+			if norm_arr.size() == vcount:
+				var step := maxi(1, tri_total / 2048)
+				var ccw_votes := 0
+				var cw_votes := 0
+				var ti := 0
+				while ti < tri_total:
+					var i0 := all_idx[ti * 3]
+					var i1 := all_idx[ti * 3 + 1]
+					var i2 := all_idx[ti * 3 + 2]
+					if i0 < vcount and i1 < vcount and i2 < vcount:
+						var fn := (pos_arr[i1] - pos_arr[i0]).cross(pos_arr[i2] - pos_arr[i0])
+						var vn := norm_arr[i0] + norm_arr[i1] + norm_arr[i2]
+						var d := fn.dot(vn)
+						if d > 1e-8:
+							ccw_votes += 1
+						elif d < -1e-8:
+							cw_votes += 1
+					ti += step
+				need_flip = ccw_votes >= cw_votes
+			else:
+				# All rip/json meshes are exported in right-handed CCW; flip to Godot CW
+				need_flip = true
+			if need_flip:
+				for ti in range(tri_total):
 					var tmp := all_idx[ti * 3 + 1]
 					all_idx[ti * 3 + 1] = all_idx[ti * 3 + 2]
 					all_idx[ti * 3 + 2] = tmp
 
+		var multi_sm := submeshes.size() > 1
 		for sm in submeshes:
 			if int(sm.get("topology", 0)) != 0:
 				continue
@@ -156,6 +174,11 @@ func _import_meshes() -> void:
 				arrays[Mesh.ARRAY_BONES] = joints_arr
 				arrays[Mesh.ARRAY_WEIGHTS] = weights_arr
 			arrays[Mesh.ARRAY_INDEX] = sub_idx
+			if multi_sm:
+				# Compact vertices per surface so 113-submesh Combined Meshes don't duplicate 42 MB!
+				arrays = _compact_surface_arrays(arrays)
+				if arrays.is_empty():
+					continue
 			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 
 		if am.get_surface_count() > 0:
@@ -351,6 +374,19 @@ func _import_prefabs() -> void:
 		root.free()
 	print("Imported prefabs: %d" % count)
 
+func _is_junk_scene_node(nd: Dictionary) -> bool:
+	var nm := str(nd.get("name", ""))
+	var tag := str(nd.get("tag", ""))
+	if tag == "EditorOnly":
+		return true
+	if nm in ["BakeWater", "BakingStuff", "DevLayout", "CloudSphereTop", "CloudSphereFar",
+			"DevIsland", "Island1Source", "Island2Source", "Island3Source",
+			"Island4Source", "Island5Source", "BoatMask"]:
+		return true
+	if nm.begins_with("ParkourTestingSource"):
+		return true
+	return false
+
 func _build_node_tree(data: Dictionary, is_scene: bool) -> Node3D:
 	var root := Node3D.new()
 	root.name = str(data.get("name", "Root"))
@@ -360,25 +396,56 @@ func _build_node_tree(data: Dictionary, is_scene: bool) -> Node3D:
 	if is_scene:
 		_add_scene_environment(root, data)
 
+	# Precompute hierarchy activity & junk-subtree flags so inactive nodes disable colliders
+	# and scene editor/baking/cloud/source junk subtrees are stripped cleanly.
+	var active_in_hier: Dictionary = {}
+	var skip_node: Dictionary = {}
 	for tf_id_str in nodes_map.keys():
+		var cur := str(tf_id_str)
+		var act := true
+		var junk := false
+		var depth := 0
+		while cur != "" and cur != "0" and nodes_map.has(cur) and depth < 64:
+			var cnd: Dictionary = nodes_map[cur]
+			if not bool(cnd.get("active", true)):
+				act = false
+			if (is_scene and _is_junk_scene_node(cnd)) or str(cnd.get("name", "")) == "BoatMask":
+				junk = true
+				break
+			cur = str(int(cnd.get("fatherID", 0)))
+			depth += 1
+		active_in_hier[str(tf_id_str)] = act
+		skip_node[str(tf_id_str)] = junk
+
+	for tf_id_str in nodes_map.keys():
+		if bool(skip_node.get(str(tf_id_str), false)):
+			continue
 		var nd: Dictionary = nodes_map[tf_id_str]
 		var n := Node3D.new()
 		n.name = _safe_node_name(str(nd.get("name", "Node")))
+		var fid := str(int(nd.get("fatherID", 0)))
+		var is_top_level := (fid == "0" or not nodes_map.has(fid))
 		var lp: Array = nd.get("localPosition", [0, 0, 0])
 		var lr: Array = nd.get("localRotation", [0, 0, 0, 1])
 		var ls: Array = nd.get("localScale", [1, 1, 1])
-		n.position = Vector3(lp[0], lp[1], lp[2])
-		n.quaternion = Quaternion(lr[0], lr[1], lr[2], lr[3]).normalized()
+		if not is_scene and is_top_level:
+			# Unity Instantiate(prefab, pos, rot) overwrites the prefab root's serialized scene pos/rot.
+			# Zeroing root pos/rot fixes Boat (was +10.75,0,+52.84 & rotated 90 deg!) and 110 other prefabs!
+			n.position = Vector3.ZERO
+			n.quaternion = Quaternion.IDENTITY
+		else:
+			n.position = Vector3(lp[0], lp[1], lp[2])
+			n.quaternion = Quaternion(lr[0], lr[1], lr[2], lr[3]).normalized()
 		n.scale = Vector3(ls[0], ls[1], ls[2])
 		n.visible = bool(nd.get("active", true))
 		n.set_meta("unity_tf_id", int(nd.get("tfID", 0)))
 		n.set_meta("unity_layer", int(nd.get("layer", 0)))
 		n.set_meta("unity_tag", str(nd.get("tag", "Untagged")))
-		_attach_components(n, nd)
+		_attach_components(n, nd, bool(active_in_hier.get(str(tf_id_str), true)), is_scene)
 		created[str(tf_id_str)] = n
 
 	# Link hierarchy
-	for tf_id_str in nodes_map.keys():
+	for tf_id_str in created.keys():
 		var nd: Dictionary = nodes_map[tf_id_str]
 		var n: Node = created[str(tf_id_str)]
 		var fid := str(int(nd.get("fatherID", 0)))
@@ -453,13 +520,14 @@ func _add_scene_environment(root: Node3D, data: Dictionary) -> void:
 	we.environment = env
 	root.add_child(we)
 
-func _attach_components(n: Node3D, nd: Dictionary) -> void:
+func _attach_components(n: Node3D, nd: Dictionary, is_active_hier: bool = true, is_scene: bool = true) -> void:
 	var comps: Array = nd.get("components", [])
 	var mesh_filter: Dictionary = {}
 	var mesh_renderer: Dictionary = {}
 	var skinned: Dictionary = {}
 	var monos: Array = []
-	var layer_bit: int = 1 << clampi(int(nd.get("layer", 0)), 0, 31)
+	var unity_layer: int = clampi(int(nd.get("layer", 0)), 0, 31)
+	var layer_bit: int = 1 << unity_layer
 
 	for c in comps:
 		var cid := int(c.get("classID", 0))
@@ -478,23 +546,32 @@ func _attach_components(n: Node3D, nd: Dictionary) -> void:
 		elif cid == 82:
 			_add_audio(n, c)
 		elif cid in [65, 135, 136]:
-			_add_simple_collider(n, c, layer_bit)
+			_add_simple_collider(n, c, layer_bit, unity_layer, is_active_hier)
 		elif cid == 64:
-			_add_mesh_collider(n, c, layer_bit)
+			_add_mesh_collider(n, c, layer_bit, is_active_hier)
 
 	if not mesh_filter.is_empty() and not mesh_renderer.is_empty():
-		var mi := _make_mesh_instance(mesh_filter.get("mesh"), mesh_renderer, str(nd.get("name", "")))
+		var mi := _make_mesh_instance(mesh_filter.get("mesh"), mesh_renderer, str(nd.get("name", "")), is_scene)
 		if mi != null:
 			n.add_child(mi)
 	elif not skinned.is_empty():
-		var mi := _make_mesh_instance(skinned.get("mesh"), skinned, str(nd.get("name", "")))
+		var mi := _make_mesh_instance(skinned.get("mesh"), skinned, str(nd.get("name", "")), is_scene)
 		if mi != null:
 			n.add_child(mi)
 
 	if not monos.is_empty():
 		n.set_meta("unity_components", monos)
 
-func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String = "") -> MeshInstance3D:
+func _is_hero_structure(node_name: String) -> bool:
+	var ln := node_name.to_lower()
+	for kw in ["island", "water", "dock", "lighthouse", "casino", "shop", "boat", "sliceofbice", "npc", "bridge", "pier", "volcano", "mountain", "lava", "grill"]:
+		if kw in ln:
+			return true
+	return false
+
+func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String = "", is_scene: bool = true) -> MeshInstance3D:
+	if node_name == "BoatMask":
+		return null
 	if not (mesh_ref is Dictionary):
 		return null
 	var key := "%s_%d" % [str(mesh_ref.get("guid", "")), int(mesh_ref.get("fileID", 0))]
@@ -535,6 +612,16 @@ func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String 
 	var cs := int(rend.get("castShadows", 1))
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if cs == 0 else (GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if cs == 3 else GeometryInstance3D.SHADOW_CASTING_SETTING_ON)
 
+	# Distance visibility culling for small/medium scene decorations (keeps hero islands/buildings/boats always visible)
+	if is_scene and mi.mesh != null and not _is_hero_structure(node_name):
+		var diag := mi.mesh.get_aabb().size.length()
+		if diag < 3.0:
+			mi.visibility_range_end = 95.0
+			mi.visibility_range_end_margin = 10.0
+		elif diag < 9.0:
+			mi.visibility_range_end = 190.0
+			mi.visibility_range_end_margin = 15.0
+
 	var lm_idx := int(rend.get("lightmapIndex", -1))
 	var st: Array = rend.get("lightmapST", [1, 1, 0, 0])
 	if lm_idx < 0 and current_scene_name != "" and lm_overrides.has(current_scene_name):
@@ -543,6 +630,9 @@ func _make_mesh_instance(mesh_ref: Variant, rend: Dictionary, node_name: String 
 			var ov: Dictionary = smap[node_name]
 			lm_idx = int(ov.get("index", -1))
 			st = ov.get("st", [1, 1, 0, 0])
+	if is_combined:
+		# Unity static-batched Combined Meshes already have lightmapST baked into UV2!
+		st = [1.0, 1.0, 0.0, 0.0]
 
 	var has_lm := lm_idx >= 0 and lm_idx < current_scene_lm_lights.size() and current_scene_lm_lights[lm_idx] != null
 	var mats: Array = rend.get("materials", [])
@@ -611,13 +701,18 @@ func _add_audio(n: Node3D, c: Dictionary) -> void:
 	asp.autoplay = false
 	n.add_child(asp)
 
-func _add_simple_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
+func _add_simple_collider(n: Node3D, c: Dictionary, layer_bit: int, unity_layer: int = 0, is_active_hier: bool = true) -> void:
+	if not bool(c.get("enabled", true)):
+		return
 	var cid := int(c.get("classID", 0))
-	var body: CollisionObject3D = Area3D.new() if bool(c.get("isTrigger", false)) else StaticBody3D.new()
-	body.name = "Trigger" if bool(c.get("isTrigger", false)) else "Collider"
-	body.collision_layer = layer_bit
-	body.collision_mask = layer_bit
+	var is_trig := bool(c.get("isTrigger", false))
+	var body: CollisionObject3D = Area3D.new() if is_trig else StaticBody3D.new()
+	body.name = "Trigger" if is_trig else "Collider"
+	var add_default_bit := (not is_trig) and not (unity_layer in [2, 14, 16])
+	body.collision_layer = (layer_bit | 1) if add_default_bit else layer_bit
+	body.collision_mask = (layer_bit | 1) if add_default_bit else layer_bit
 	var cs := CollisionShape3D.new()
+	cs.disabled = not is_active_hier
 	var ctr: Array = c.get("center", [0, 0, 0])
 	cs.position = Vector3(ctr[0], ctr[1], ctr[2])
 	if cid == 65:
@@ -637,7 +732,7 @@ func _add_simple_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
 	body.add_child(cs)
 	n.add_child(body)
 
-func _add_mesh_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
+func _add_mesh_collider(n: Node3D, c: Dictionary, layer_bit: int, is_active_hier: bool = true) -> void:
 	if not bool(c.get("enabled", true)):
 		return
 	var mesh_ref = c.get("mesh")
@@ -652,16 +747,18 @@ func _add_mesh_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
 	var is_trig := bool(c.get("isTrigger", false))
 	var is_convex := bool(c.get("convex", false))
 	var kind_tag := "cvx" if (is_convex or is_trig) else "tri"
-	var col_path := "%s/colliders/%s_%s.res" % [GAME_RIPPED, key, kind_tag]
+	var cache_key := "%s_%s" % [key, kind_tag]
+	var col_path := "%s/colliders/%s.res" % [GAME_RIPPED, cache_key]
 	var sh: Shape3D = null
-	if ResourceLoader.exists(col_path):
-		sh = load(col_path)
+	if collider_cache.has(cache_key):
+		sh = load(collider_cache[cache_key])
 	else:
 		sh = m.create_convex_shape(true, true) if (is_convex or is_trig) else m.create_trimesh_shape()
 		if sh is ConcavePolygonShape3D:
 			sh.backface_collision = true
 		if sh != null:
 			ResourceSaver.save(sh, col_path, ResourceSaver.FLAG_COMPRESS)
+			collider_cache[cache_key] = col_path
 			sh = load(col_path)
 	if sh == null:
 		return
@@ -669,7 +766,11 @@ func _add_mesh_collider(n: Node3D, c: Dictionary, layer_bit: int) -> void:
 	body.name = "MeshTrigger" if is_trig else "MeshCollider"
 	body.collision_layer = layer_bit | 1
 	body.collision_mask = layer_bit | 1
+	if m.resource_name.begins_with("Combined Mesh"):
+		body.top_level = true
+		body.transform = Transform3D.IDENTITY
 	var cs := CollisionShape3D.new()
+	cs.disabled = not is_active_hier
 	cs.shape = sh
 	body.add_child(cs)
 	n.add_child(body)
@@ -759,6 +860,11 @@ func _compact_surface_arrays(arr: Array) -> Array:
 			var u := used[i] * 4
 			new_t[i * 4] = old_t[u]; new_t[i * 4 + 1] = old_t[u + 1]; new_t[i * 4 + 2] = old_t[u + 2]; new_t[i * 4 + 3] = old_t[u + 3]
 		out[Mesh.ARRAY_TANGENT] = new_t
+	if arr[Mesh.ARRAY_COLOR] != null:
+		var old_c: PackedColorArray = arr[Mesh.ARRAY_COLOR]
+		var new_c := PackedColorArray(); new_c.resize(n)
+		for i in range(n): new_c[i] = old_c[used[i]]
+		out[Mesh.ARRAY_COLOR] = new_c
 	if arr[Mesh.ARRAY_TEX_UV] != null:
 		var old_u0: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV]
 		var new_u0 := PackedVector2Array(); new_u0.resize(n)
@@ -769,6 +875,17 @@ func _compact_surface_arrays(arr: Array) -> Array:
 		var new_u1 := PackedVector2Array(); new_u1.resize(n)
 		for i in range(n): new_u1[i] = old_u1[used[i]]
 		out[Mesh.ARRAY_TEX_UV2] = new_u1
+	if arr[Mesh.ARRAY_BONES] != null and arr[Mesh.ARRAY_WEIGHTS] != null:
+		var old_b: PackedInt32Array = arr[Mesh.ARRAY_BONES]
+		var old_w: PackedFloat32Array = arr[Mesh.ARRAY_WEIGHTS]
+		var new_b := PackedInt32Array(); new_b.resize(n * 4)
+		var new_w := PackedFloat32Array(); new_w.resize(n * 4)
+		for i in range(n):
+			var u := used[i] * 4
+			new_b[i * 4] = old_b[u]; new_b[i * 4 + 1] = old_b[u + 1]; new_b[i * 4 + 2] = old_b[u + 2]; new_b[i * 4 + 3] = old_b[u + 3]
+			new_w[i * 4] = old_w[u]; new_w[i * 4 + 1] = old_w[u + 1]; new_w[i * 4 + 2] = old_w[u + 2]; new_w[i * 4 + 3] = old_w[u + 3]
+		out[Mesh.ARRAY_BONES] = new_b
+		out[Mesh.ARRAY_WEIGHTS] = new_w
 	out[Mesh.ARRAY_INDEX] = new_idx
 	return out
 

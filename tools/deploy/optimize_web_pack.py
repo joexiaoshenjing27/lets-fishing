@@ -40,9 +40,12 @@ def optimize_lightmap_imports() -> int:
             p = os.path.join(dp, fn)
             txt = open(p, encoding="utf-8", errors="ignore").read()
             orig = txt
+            # Crisp 384px lightmaps for color/shadows (9x texels vs 128px), 256px for directional lightmaps (~79MB pck)
+            limit = 256 if "_dir" in fn else 384
             txt = re.sub(r"compress/mode=\d+", "compress/mode=1", txt)
             txt = re.sub(r"compress/high_quality=true", "compress/high_quality=false", txt)
-            txt = re.sub(r"process/size_limit=\d+", "process/size_limit=128", txt)
+            txt = re.sub(r"compress/lossy_quality=[0-9.]+", "compress/lossy_quality=0.85", txt)
+            txt = re.sub(r"process/size_limit=\d+", f"process/size_limit={limit}", txt)
             if txt != orig:
                 open(p, "w", encoding="utf-8").write(txt)
                 changed += 1
@@ -82,11 +85,6 @@ def update_export_presets(refs: set[str]) -> tuple[int, int]:
         "ripped/scenes/Mini*.tscn",
         "ripped/lightmaps/Scenes/Islands/DevIsland/*",
         "ripped/lightmaps/Scenes/Islands/Mini*",
-        "ripped/lightmaps/Scenes/Islands/Island4/Lightmap-6*",
-        "ripped/lightmaps/Scenes/Islands/Island4/Lightmap-7*",
-        "ripped/lightmaps/Scenes/Islands/Island4/Lightmap-8*",
-        "ripped/lightmaps/Scenes/Islands/Island4/Lightmap-9*",
-        "ripped/lightmaps/Scenes/Islands/Island4/Lightmap-10*",
         "ripped/fonts/Other/*",
         "ripped/fonts/Font/JP_*",
         "ripped/fonts/Font/NotoSans*",
