@@ -11,6 +11,7 @@ var current_scene_name: String = ""
 var current_scene_lm_lights: Array = []
 var current_scene_lm_dirs: Array = []
 var mesh_cache: Dictionary = {}
+var mesh_bindposes_cache: Dictionary = {}
 var mat_cache: Dictionary = {}
 var shader_cache: Dictionary = {}
 var collider_cache: Dictionary = {}
@@ -109,6 +110,29 @@ func _import_meshes() -> void:
 		var joints_arr := _read_i32(raw, segs["joints"]) if segs.has("joints") else PackedInt32Array()
 		var weights_arr := _read_f32(raw, segs["weights"]) if segs.has("weights") else PackedFloat32Array()
 		var all_idx := _read_i32(raw, segs["indices"])
+
+		var vcount_pre := pos_arr.size()
+		if joints_arr.size() == vcount_pre * 4 and weights_arr.is_empty():
+			weights_arr.resize(vcount_pre * 4)
+			for wi in range(vcount_pre):
+				weights_arr[wi * 4] = 1.0
+				weights_arr[wi * 4 + 1] = 0.0
+				weights_arr[wi * 4 + 2] = 0.0
+				weights_arr[wi * 4 + 3] = 0.0
+
+		var raw_bps: Array = meta.get("bindPoses", [])
+		if not raw_bps.is_empty():
+			var bp_list: Array = []
+			for a in raw_bps:
+				if a is Array and a.size() >= 12:
+					var bx := Vector3(float(a[0]), float(a[4]), float(a[8]))
+					var by := Vector3(float(a[1]), float(a[5]), float(a[9]))
+					var bz := Vector3(float(a[2]), float(a[6]), float(a[10]))
+					var org := Vector3(float(a[3]), float(a[7]), float(a[11]))
+					bp_list.append(Transform3D(Basis(bx, by, bz), org))
+				else:
+					bp_list.append(Transform3D.IDENTITY)
+			mesh_bindposes_cache[key] = bp_list
 
 		var am := ArrayMesh.new()
 		am.resource_name = str(meta.get("name", key))
@@ -417,6 +441,9 @@ func _build_node_tree(data: Dictionary, is_scene: bool) -> Node3D:
 		active_in_hier[str(tf_id_str)] = act
 		skip_node[str(tf_id_str)] = junk
 
+	var pending_smrs: Array = []
+	var pending_iks: Array = []
+
 	for tf_id_str in nodes_map.keys():
 		if bool(skip_node.get(str(tf_id_str), false)):
 			continue
@@ -441,7 +468,7 @@ func _build_node_tree(data: Dictionary, is_scene: bool) -> Node3D:
 		n.set_meta("unity_tf_id", int(nd.get("tfID", 0)))
 		n.set_meta("unity_layer", int(nd.get("layer", 0)))
 		n.set_meta("unity_tag", str(nd.get("tag", "Untagged")))
-		_attach_components(n, nd, bool(active_in_hier.get(str(tf_id_str), true)), is_scene)
+		_attach_components(n, nd, bool(active_in_hier.get(str(tf_id_str), true)), is_scene, pending_smrs, pending_iks)
 		created[str(tf_id_str)] = n
 
 	# Link hierarchy
@@ -453,6 +480,14 @@ func _build_node_tree(data: Dictionary, is_scene: bool) -> Node3D:
 			created[fid].add_child(n)
 		else:
 			root.add_child(n)
+
+	# Pass 1: Resolve Unity IK.cs FABRIK chains (bends NPC arms from T-pose to HandLeft/HandRight!)
+	for ik_entry in pending_iks:
+		_resolve_unity_ik(ik_entry["node"], ik_entry["fields"], created, root)
+
+	# Pass 2: Bind every SkinnedMeshRenderer to a Skeleton3D + Skin with posed bone transforms
+	for smr_entry in pending_smrs:
+		_bind_skinned_mesh(smr_entry["node"], smr_entry["mi"], smr_entry["skinned"], created, root)
 
 	_set_owner_recursive(root, root)
 	return root
@@ -520,7 +555,7 @@ func _add_scene_environment(root: Node3D, data: Dictionary) -> void:
 	we.environment = env
 	root.add_child(we)
 
-func _attach_components(n: Node3D, nd: Dictionary, is_active_hier: bool = true, is_scene: bool = true) -> void:
+func _attach_components(n: Node3D, nd: Dictionary, is_active_hier: bool = true, is_scene: bool = true, pending_smrs: Array = [], pending_iks: Array = []) -> void:
 	var comps: Array = nd.get("components", [])
 	var mesh_filter: Dictionary = {}
 	var mesh_renderer: Dictionary = {}
@@ -539,6 +574,10 @@ func _attach_components(n: Node3D, nd: Dictionary, is_active_hier: bool = true, 
 			skinned = c
 		elif cid == 114:
 			monos.append(c)
+			if str(c.get("scriptName", "")) == "IK":
+				var flds: Dictionary = c.get("fields", {})
+				if int(flds.get("m_Enabled", 1)) != 0:
+					pending_iks.append({"node": n, "fields": flds})
 		elif cid == 108:
 			_add_light(n, c)
 		elif cid == 20:
@@ -558,9 +597,184 @@ func _attach_components(n: Node3D, nd: Dictionary, is_active_hier: bool = true, 
 		var mi := _make_mesh_instance(skinned.get("mesh"), skinned, str(nd.get("name", "")), is_scene)
 		if mi != null:
 			n.add_child(mi)
+			pending_smrs.append({"node": n, "mi": mi, "skinned": skinned})
 
 	if not monos.is_empty():
 		n.set_meta("unity_components", monos)
+
+func _get_tree_transform(n: Node3D, stop_root: Node3D) -> Transform3D:
+	var xf := Transform3D.IDENTITY
+	var cur: Node = n
+	while cur != null and cur != stop_root and cur is Node3D:
+		xf = (cur as Node3D).transform * xf
+		cur = cur.get_parent()
+	return xf
+
+func _set_tree_transform(n: Node3D, world_xf: Transform3D, stop_root: Node3D) -> void:
+	var p := n.get_parent()
+	if p != null and p != stop_root and p is Node3D:
+		var p_xf := _get_tree_transform(p as Node3D, stop_root)
+		n.transform = p_xf.affine_inverse() * world_xf
+	else:
+		n.transform = world_xf
+
+func _quat_from_to(from_dir: Vector3, to_dir: Vector3) -> Quaternion:
+	var f := from_dir.normalized()
+	var t := to_dir.normalized()
+	var d := f.dot(t)
+	if d > 0.999999:
+		return Quaternion.IDENTITY
+	if d < -0.999999:
+		var axis := Vector3.UP.cross(f)
+		if axis.length_squared() < 1e-6:
+			axis = Vector3.RIGHT.cross(f)
+		return Quaternion(axis.normalized(), PI)
+	return Quaternion(f, t)
+
+func _resolve_unity_ik(end_bone: Node3D, fields: Dictionary, created: Dictionary, stop_root: Node3D) -> void:
+	var target_ref = fields.get("Target")
+	if not (target_ref is Dictionary):
+		return
+	var target_id := str(int(target_ref.get("fileID", 0)))
+	if not created.has(target_id):
+		return
+	var target_node: Node3D = created[target_id]
+	var chain_len := maxi(1, int(fields.get("_chainLength", 2)))
+	var iterations := clampi(int(fields.get("_iterations", 5)), 1, 16)
+	var delta_tol := maxf(0.0001, float(fields.get("_delta", 0.001)))
+
+	# Gather bone chain [root_bone .. end_bone]
+	var bones: Array[Node3D] = []
+	bones.resize(chain_len + 1)
+	var cur: Node = end_bone
+	for i in range(chain_len, -1, -1):
+		if not (cur is Node3D) or cur == stop_root:
+			return
+		bones[i] = cur as Node3D
+		cur = cur.get_parent()
+
+	var positions: Array[Vector3] = []
+	positions.resize(chain_len + 1)
+	for i in range(chain_len + 1):
+		positions[i] = _get_tree_transform(bones[i], stop_root).origin
+
+	var bone_lens: Array[float] = []
+	bone_lens.resize(chain_len)
+	var total_len := 0.0
+	for i in range(chain_len):
+		var bl := positions[i].distance_to(positions[i + 1])
+		if bl < 1e-5:
+			return
+		bone_lens[i] = bl
+		total_len += bl
+
+	var target_xf := _get_tree_transform(target_node, stop_root)
+	var off_d = fields.get("_targetOffset")
+	var off_v := Vector3.ZERO
+	if off_d is Dictionary:
+		# Unity LHS -> Godot RHS Z-mirror
+		off_v = Vector3(float(off_d.get("x", 0.0)), float(off_d.get("y", 0.0)), -float(off_d.get("z", 0.0)))
+	var target_pos := target_xf.origin + target_xf.basis.orthonormalized() * off_v
+
+	var pole_node: Node3D = null
+	var pole_ref = fields.get("_pole")
+	if pole_ref is Dictionary:
+		var pole_id := str(int(pole_ref.get("fileID", 0)))
+		if created.has(pole_id):
+			pole_node = created[pole_id]
+
+	# Solve FABRIK in scene-root space
+	if positions[0].distance_to(target_pos) >= total_len:
+		var dir := (target_pos - positions[0]).normalized()
+		for j in range(1, chain_len + 1):
+			positions[j] = positions[j - 1] + dir * bone_lens[j - 1]
+	else:
+		# Nudge mid-joints slightly toward pole if chain starts perfectly straight & collinear with target
+		if pole_node != null and chain_len >= 2:
+			var pole_pos_init := _get_tree_transform(pole_node, stop_root).origin
+			for j in range(1, chain_len):
+				var to_pole := (pole_pos_init - positions[j])
+				if to_pole.length_squared() > 1e-6:
+					positions[j] += to_pole.normalized() * 0.02
+		for _it in range(iterations):
+			# Backward pass
+			positions[chain_len] = target_pos
+			for j in range(chain_len - 1, 0, -1):
+				var d := positions[j] - positions[j + 1]
+				if d.length_squared() > 1e-10:
+					positions[j] = positions[j + 1] + d.normalized() * bone_lens[j]
+			# Forward pass
+			for j in range(1, chain_len + 1):
+				var d := positions[j] - positions[j - 1]
+				if d.length_squared() > 1e-10:
+					positions[j] = positions[j - 1] + d.normalized() * bone_lens[j - 1]
+			if positions[chain_len].distance_to(target_pos) < delta_tol:
+				break
+
+	# Pole constraint (rotates elbow toward LeftPole / RightPole)
+	if pole_node != null:
+		var pole_pos := _get_tree_transform(pole_node, stop_root).origin
+		for i in range(1, chain_len):
+			var axis := positions[i + 1] - positions[i - 1]
+			if axis.length_squared() > 1e-8:
+				var nrm := axis.normalized()
+				var rel_cur := positions[i] - positions[i - 1]
+				var proj_cur := rel_cur - nrm * rel_cur.dot(nrm)
+				var rel_pole := pole_pos - positions[i - 1]
+				var proj_pole := rel_pole - nrm * rel_pole.dot(nrm)
+				if proj_cur.length_squared() > 1e-8 and proj_pole.length_squared() > 1e-8:
+					var ang := proj_cur.normalized().signed_angle_to(proj_pole.normalized(), nrm)
+					positions[i] = positions[i - 1] + rel_cur.rotated(nrm, ang)
+
+	# Apply solved bone rotations down the chain
+	for i in range(chain_len):
+		var wxf := _get_tree_transform(bones[i], stop_root)
+		var child_wxf := _get_tree_transform(bones[i + 1], stop_root)
+		var cur_dir := child_wxf.origin - wxf.origin
+		var des_dir := positions[i + 1] - wxf.origin
+		if cur_dir.length_squared() > 1e-10 and des_dir.length_squared() > 1e-10:
+			var dq := _quat_from_to(cur_dir, des_dir)
+			var new_basis := Basis(dq) * wxf.basis
+			_set_tree_transform(bones[i], Transform3D(new_basis, wxf.origin), stop_root)
+
+func _bind_skinned_mesh(n: Node3D, mi: MeshInstance3D, skinned: Dictionary, created: Dictionary, stop_root: Node3D) -> void:
+	var mesh_ref = skinned.get("mesh")
+	if not (mesh_ref is Dictionary):
+		return
+	var key := "%s_%d" % [str(mesh_ref.get("guid", "")), int(mesh_ref.get("fileID", 0))]
+	var bind_poses: Array = mesh_bindposes_cache.get(key, [])
+	var bones_arr: Array = skinned.get("bones", [])
+	if bind_poses.is_empty() or bones_arr.is_empty():
+		return
+
+	var skel := Skeleton3D.new()
+	skel.name = "Skeleton"
+	n.remove_child(mi)
+	n.add_child(skel)
+	skel.add_child(mi)
+	mi.transform = Transform3D.IDENTITY
+	mi.skeleton = NodePath("..")
+	mi.extra_cull_margin = 1.0
+
+	var skin := Skin.new()
+	var skel_world := _get_tree_transform(n, stop_root)
+	var skel_inv := skel_world.affine_inverse()
+
+	for bi in range(bones_arr.size()):
+		var bref = bones_arr[bi]
+		var btid := str(int(bref.get("fileID", 0))) if bref is Dictionary else "0"
+		var b_in_skel := Transform3D.IDENTITY
+		if created.has(btid):
+			b_in_skel = skel_inv * _get_tree_transform(created[btid], stop_root)
+		skel.add_bone("b_%d" % bi)
+		skel.set_bone_rest(bi, b_in_skel)
+		skel.set_bone_pose_position(bi, b_in_skel.origin)
+		skel.set_bone_pose_rotation(bi, b_in_skel.basis.orthonormalized().get_rotation_quaternion())
+		skel.set_bone_pose_scale(bi, b_in_skel.basis.get_scale())
+		var bp: Transform3D = bind_poses[bi] if bi < bind_poses.size() else Transform3D.IDENTITY
+		skin.add_bind(bi, bp)
+
+	mi.skin = skin
 
 func _is_hero_structure(node_name: String) -> bool:
 	var ln := node_name.to_lower()
